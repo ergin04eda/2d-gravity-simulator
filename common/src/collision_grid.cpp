@@ -1,0 +1,111 @@
+#include "collision_grid.hpp"
+
+#include <oneapi/tbb/enumerable_thread_specific.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <iterator>
+#include <limits>
+#include <numeric>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "collision_rules.hpp"
+#include "par_config.hpp"
+#include "point.hpp"
+#include "profile.hpp"
+
+namespace common {
+
+  namespace {
+
+    // At most about this many cells per particle, so building and clearing the grid stays cheap
+    // when the particles are spread out.
+    constexpr double max_cells_per_particle = 4.0;
+
+  }  // namespace
+
+  collision_grid::collision_grid(std::span<point const> centres, double max_radius) {
+    if (centres.empty()) { return; }
+    auto const [left, right] = std::ranges::minmax(centres, {}, &point::x);
+    auto const [bottom, top] = std::ranges::minmax(centres, {}, &point::y);
+    min_x_                   = left.x;
+    min_y_                   = bottom.y;
+    double const width       = right.x - left.x;
+    double const height      = top.y - bottom.y;
+    double const cells_per_axis =
+        std::max(1.0, std::sqrt(max_cells_per_particle * static_cast<double>(centres.size())));
+    cell_ = std::max({2.0 * max_radius, std::max(width, height) / cells_per_axis,
+                      std::numeric_limits<double>::min()});
+    cols_ = static_cast<std::size_t>(width / cell_) + 1;
+    rows_ = static_cast<std::size_t>(height / cell_) + 1;
+
+    // counting sort of the particles by cell; stable, so indices stay ascending inside a cell
+    cell_of_.resize(centres.size());
+    std::ranges::transform(centres, cell_of_.begin(),
+                           [this](point const & p) { return cell_index(p); });
+    start_.assign(cols_ * rows_ + 1, 0);
+    for (std::size_t const cell : cell_of_) { ++start_.at(cell + 1); }
+    std::partial_sum(start_.begin(), start_.end(), start_.begin());
+    std::vector<std::size_t> next(start_.begin(), std::prev(start_.end()));
+    members_.resize(centres.size());
+    for (std::size_t k = 0; k < cell_of_.size(); ++k) {
+      std::size_t & slot = next.at(cell_of_.at(k));
+      members_.at(slot)  = k;
+      ++slot;
+    }
+  }
+
+  void collision_grid::later_neighbours(std::size_t i, std::vector<std::size_t> & out) const {
+    out.clear();
+    for_each_later_neighbour(i, [&out](std::size_t j) { out.push_back(j); });
+    std::ranges::sort(out);
+  }
+
+  std::size_t collision_grid::cell_index(point const & p) const {
+    std::size_t const col = std::min(static_cast<std::size_t>((p.x - min_x_) / cell_), cols_ - 1);
+    std::size_t const row = std::min(static_cast<std::size_t>((p.y - min_y_) / cell_), rows_ - 1);
+    return row * cols_ + col;
+  }
+
+  std::vector<std::pair<std::size_t, std::size_t>> find_overlapping_pairs(
+      std::span<point const> centres, std::span<double const> radii, par_config const & par) {
+    std::size_t const n = std::min(centres.size(), radii.size());
+    if (n < 2) { return {}; }
+
+    collision_grid const grid = [centres, radii, n] {
+      profile::scoped_timer const timer{profile::phase::grid};
+      return collision_grid{centres.first(n), *std::ranges::max_element(radii.first(n))};
+    }();
+
+    profile::scoped_timer const timer{profile::phase::detection};
+    // Positions and radii do not change during the search, so every i can be checked at the same
+    // time. Each thread appends to its own pair list; nothing is shared, and a thread that finds
+    // nothing allocates nothing.
+    tbb::enumerable_thread_specific<std::vector<std::pair<std::size_t, std::size_t>>> found;
+    par_for(n, par.grain_collide, par.partitioner,
+            [&found, &grid, centres, radii](std::size_t begin, std::size_t end) {
+              auto & local = found.local();
+              for (std::size_t i = begin; i < end; ++i) {
+                auto const ci   = centres.subspan(i, 1).front();
+                double const ri = radii.subspan(i, 1).front();
+                auto const check = [&local, ci, ri, i, centres, radii](std::size_t j) {
+                  auto const cj   = centres.subspan(j, 1).front();
+                  double const rj = radii.subspan(j, 1).front();
+                  if (overlaps(ci.x - cj.x, ci.y - cj.y, ri, rj)) { local.emplace_back(i, j); }
+                };
+                grid.for_each_later_neighbour(i, check);
+              }
+            });
+
+    // Join the per-thread lists and sort them, so the result is the same (i, j) order as a
+    // sequential scan for any thread count or partitioner. Most steps find nothing.
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    for (auto const & local : found) { pairs.insert(pairs.end(), local.begin(), local.end()); }
+    std::ranges::sort(pairs);
+    return pairs;
+  }
+
+}  // namespace common
